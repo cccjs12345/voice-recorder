@@ -41,7 +41,7 @@
 
 ### 方式一：直接下载 exe（推荐给不装 Python 的人）
 
-到 [Releases](https://github.com/dam/voice-recorder/releases) 下载 `语音录音机.exe`，双击。
+到 [Releases](https://github.com/cccjs12345/voice-recorder/releases) 下载 `语音录音机.exe`，双击。
 
 首次启动会解压到临时目录，慢 1–3 秒；不需要安装、不需要管理员、不需要 Python。
 
@@ -132,6 +132,6 @@ Win7/8 与 Win10 早期版本不支持进程回环，可退回 `voice_capture.py
 
 Uses WASAPI *process loopback* (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`, Win10 2004+), so it captures only the target app's audio stream — no driver, no admin rights, no database decryption, and it works even when the sound is routed to Bluetooth headphones.
 
-Double-click the exe from [Releases](https://github.com/dam/voice-recorder/releases) or run `python voice_gui.py`. Set the target process name in the "进程" field (`Weixin.exe`, `QQ.exe`, `chrome.exe`, ...). Output: 24 kHz mono WAV, split on silence, in `out/`.
+Double-click the exe from [Releases](https://github.com/cccjs12345/voice-recorder/releases) or run `python voice_gui.py`. Set the target process name in the "进程" field (`Weixin.exe`, `QQ.exe`, `chrome.exe`, ...). Output: 24 kHz mono WAV, split on silence, in `out/`.
 
 MIT licensed.
