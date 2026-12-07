@@ -1,0 +1,3 @@
+numpy>=1.24
+# 可选：勾选“同时导出 MP3”时需要，会自动带上 ffmpeg 二进制
+imageio-ffmpeg>=0.5.1

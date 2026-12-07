@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+out/
+config.json
+probe_report.txt
+*.wav
+*.mp3
+.venv/
+venv/
+.idea/
+.vscode/
+*.exe
