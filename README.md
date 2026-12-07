@@ -41,9 +41,17 @@
 
 ### 方式一：直接下载 exe（推荐给不装 Python 的人）
 
-到 [Releases](https://github.com/cccjs12345/voice-recorder/releases) 下载 `语音录音机.exe`，双击。
+[**⬇ 下载 VoiceRecorder-win64-v1.0.0.exe**](https://github.com/cccjs12345/voice-recorder/releases/download/v1.0.0/VoiceRecorder-win64-v1.0.0.exe) · 60.77 MB
 
-首次启动会解压到临时目录，慢 1–3 秒；不需要安装、不需要管理员、不需要 Python。
+双击即用。首次启动会解压到临时目录，慢 1–3 秒；不需要安装、不需要管理员、不需要 Python。
+
+```
+SHA256  790d22259caab962e6a5df11c2025ac28f7fff5a04b05693b829f09a186182f8
+```
+
+校验（可选）：`certutil -hashfile VoiceRecorder-win64-v1.0.0.exe SHA256`
+
+被 SmartScreen 拦下时点「更多信息」→「仍要运行」——未签名 exe 的正常提示。全部版本见 [Releases](https://github.com/cccjs12345/voice-recorder/releases)。
 
 ### 方式二：跑源码
 
