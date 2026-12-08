@@ -59,6 +59,8 @@ BLOCK_SEC = 0.1
 PRE_ROLL = 0.4
 TAIL_SILENCE = 0.9
 MIN_CLIP = 0.3
+# 关掉自动切条后单条最长时长（秒）；到点先落盘一段，避免内存无限涨
+MAX_CLIP_SEC = float(os.environ.get("VOICE_MAX_CLIP", "600"))
 BLOCK = int(CAPTURE_RATE * BLOCK_SEC)
 
 # ---------------------------------------------------------------- COM 基础
@@ -350,17 +352,29 @@ NOISE_PROCESSES = {"audiodg.exe", "nvcontainer.exe", "svchost.exe", "system",
 
 
 def exe_name(pid):
-    """PID -> 可执行文件名；取不到（进程已退出 / 无权限）返回空串。"""
+    """PID -> 可执行文件名；取不到（进程已退出 / 无权限 / 名字乱码）返回空串。"""
     try:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_uint]
+        k32.QueryFullProcessImageNameW.restype = ctypes.c_int
+        k32.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                                   ctypes.c_wchar_p,
+                                                   ctypes.POINTER(ctypes.c_uint)]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
         if not h:
             return ""
         try:
             buf = ctypes.create_unicode_buffer(1024)
             n = ctypes.c_uint(1024)
-            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
-                return os.path.basename(buf.value)
+            if not k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+                return ""
+            name = os.path.basename(buf.value)
+            # 加固：个别进程会返回乱码（私有区字符），当作取不到名字
+            if not name or any("\ue000" <= ch <= "\uf8ff" or ch == "\ufffd" for ch in name):
+                return ""
+            return name
         finally:
             k32.CloseHandle(h)
     except Exception:
@@ -410,8 +424,11 @@ def list_audio_sessions():
             ole32.CoUninitialize()
         except Exception:
             pass
+    me = os.getpid()
+    # 取不到名字的会话基本都是已退出进程留下的幽灵会话，选了也录不到声音，直接不列
     rows = [v for v in found.values()
-            if v["pid"] and v["name"].lower() not in NOISE_PROCESSES]
+            if v["pid"] and v["pid"] != me and v["name"]
+            and v["name"].lower() not in NOISE_PROCESSES]
     rows.sort(key=lambda d: (-d["peak"], d["name"].lower()))
     return rows
 
@@ -463,7 +480,7 @@ def _scan_device(dev, found):
                         peak = float(f.value)
                     com_release(meter)
                 old = found.get(pid.value)
-                name = (old or {}).get("name") or exe_name(pid.value) or f"PID {pid.value}"
+                name = (old or {}).get("name") or exe_name(pid.value)
                 if old is None or peak > old["peak"]:
                     found[pid.value] = {"pid": pid.value, "name": name, "peak": peak}
             finally:
@@ -537,9 +554,13 @@ def wav_to_mp3(wav_path, mp3_path):
 
 class Engine:
     def __init__(self, out_dir, want_mp3=False, on_clip=None, on_status=None,
-                 proc_name=DEFAULT_PROC):
+                 proc_name=DEFAULT_PROC, auto_split=True,
+                 tail_silence=TAIL_SILENCE, max_clip_sec=MAX_CLIP_SEC):
         self.out_dir = out_dir
         self.want_mp3 = want_mp3
+        self.auto_split = bool(auto_split)
+        self.tail_silence = float(tail_silence)
+        self.max_clip_sec = float(max_clip_sec)
         self.on_clip = on_clip or (lambda info: None)
         self.on_status = on_status or (lambda text: None)
         self.proc_name = proc_name
@@ -632,8 +653,10 @@ class Engine:
         pre = deque(maxlen=int(PRE_ROLL / BLOCK_SEC))
         clip = None
         quiet = 0
-        tail_n = int(TAIL_SILENCE / BLOCK_SEC)
+        tail_n = max(1, int(round(self.tail_silence / BLOCK_SEC)))
         min_n = int(MIN_CLIP / BLOCK_SEC)
+        max_n = max(1, int(self.max_clip_sec / BLOCK_SEC))
+        thr = 0.0035
         next_tick = time.time()
 
         while self.running:
@@ -664,12 +687,23 @@ class Engine:
                     quiet += 1
                 else:
                     quiet = 0
-                if quiet >= tail_n:
+                if self.auto_split and quiet >= tail_n:
                     blocks = clip[:-quiet] if quiet else clip
                     self._finish(blocks, thr, min_n)
                     clip = None
                     quiet = 0
                     pre.clear()
+                elif len(clip) >= max_n:
+                    # 连续录得太长，先落盘一段，避免占满内存
+                    self._finish(clip, thr, min_n)
+                    clip = None
+                    quiet = 0
+                    pre.clear()
+
+        # 线程退出时，正在录的那一段也要存（否则点“停止”会扔掉手上的内容）
+        if clip:
+            blocks = clip[:-quiet] if (self.auto_split and quiet) else clip
+            self._finish(blocks, thr, min_n)
 
     def _finish(self, blocks, thr, min_n):
         levels = [float(np.sqrt(np.mean(b * b))) for b in blocks]
@@ -972,16 +1006,29 @@ def run_gui():
         if state["running"]:
             return
         name = proc_var.get().strip() or DEFAULT_PROC
+        try:
+            sil = float(sil_var.get())
+        except ValueError:
+            sil = TAIL_SILENCE
+        sil = min(30.0, max(0.5, sil))
+        sil_var.set(f"{sil:g}")
         cfg["proc"] = name
         cfg["mp3"] = bool(mp3_var.get())
+        cfg["auto_split"] = bool(split_var.get())
+        cfg["tail_silence"] = sil
         save_config(cfg)
         eng = Engine(out_dir, want_mp3=mp3_var.get(), proc_name=name,
+                     auto_split=split_var.get(), tail_silence=sil,
                      on_clip=lambda info: ui_q.put(("clip", info)),
                      on_status=lambda t: ui_q.put(("status", t)))
         if eng.start():
             state["engine"] = eng
             state["running"] = True
-            status_label.config(text=f"● 监听中（在 {name} 里播放声音）", fg="#2b7a4b")
+            if split_var.get():
+                tip = f"● 监听中（静音 {sil:g} 秒自动切条）"
+            else:
+                tip = "● 监听中（连续录，点■停止才存盘）"
+            status_label.config(text=tip, fg="#2b7a4b")
             start_btn.config(state="disabled")
             stop_btn.config(state="normal")
         else:
@@ -1004,7 +1051,26 @@ def run_gui():
                width=14).pack(side="left")
 
     mp3_var = tk.BooleanVar(value=bool(cfg.get("mp3", False)))
-    ttk.Checkbutton(bottom, text="同时导出 MP3", variable=mp3_var).pack(side="right")
+    split_var = tk.BooleanVar(value=bool(cfg.get("auto_split", True)))
+    sil_var = tk.StringVar(value=f"{float(cfg.get('tail_silence', TAIL_SILENCE)):g}")
+
+    opt = tk.Frame(bottom, bg="#f5f6f8")
+    opt.pack(side="right")
+    ttk.Checkbutton(opt, text="同时导出 MP3", variable=mp3_var).pack(side="left", padx=(10, 0))
+    ttk.Checkbutton(opt, text="自动切条", variable=split_var).pack(side="left", padx=(12, 0))
+    tk.Label(opt, text="静音", bg="#f5f6f8",
+             font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(6, 0))
+    sil_entry = tk.Entry(opt, textvariable=sil_var, width=4, justify="center",
+                         font=("Consolas", 10))
+    sil_entry.pack(side="left")
+    tk.Label(opt, text="秒", bg="#f5f6f8",
+             font=("Microsoft YaHei UI", 9)).pack(side="left")
+
+    def _sync_sil_state(*_):
+        sil_entry.config(state="normal" if split_var.get() else "disabled")
+
+    split_var.trace_add("write", _sync_sil_state)
+    _sync_sil_state()
 
     def on_close():
         try:
