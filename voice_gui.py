@@ -23,6 +23,36 @@ import numpy as np
 
 DEFAULT_PROC = "Weixin.exe"
 
+# 「进程」下拉框里的固定可选项：显示成「exe · 中文名」，内部只认 exe 那一段
+PRESETS = [
+    ("Weixin.exe", "微信"),
+    ("WeChat.exe", "微信 3.x"),
+    ("WeChatAppEx.exe", "微信小视频号"),
+    ("msedge.exe", "Edge 浏览器"),
+    ("chrome.exe", "Chrome 浏览器"),
+    ("QQ.exe", "QQ"),
+    ("cloudmusic.exe", "网易云音乐"),
+    ("PotPlayerMini64.exe", "PotPlayer"),
+]
+
+
+def preset_label(exe):
+    """exe 名 -> 下拉框里显示的文本（认不出就原样返回）。"""
+    for e, n in PRESETS:
+        if e.lower() == (exe or "").strip().lower():
+            return f"{e} · {n}"
+    return (exe or "").strip()
+
+
+def parse_proc(text):
+    """下拉框文本 / 进程名 / PID -> 干净的进程名或 PID。"""
+    t = (text or "").strip()
+    if " · " in t:
+        t = t.split(" · ")[0].strip()
+    elif "·" in t:
+        t = t.split("·")[0].strip()
+    return t
+
 # 打包成 --windowed 后自身无控制台，启动控制台子进程会弹黑框，必须显式隐藏
 CREATE_NO_WINDOW = 0x08000000
 
@@ -774,15 +804,16 @@ def run_gui():
     proc_row.pack(fill="x")
     tk.Label(proc_row, text="进程", bg="#f5f6f8", width=6, anchor="w",
              font=("Microsoft YaHei UI", 10)).pack(side="left")
-    proc_var = tk.StringVar(value=cfg.get("proc", DEFAULT_PROC))
-    proc_entry = tk.Entry(proc_row, textvariable=proc_var, width=22,
-                          font=("Consolas", 10))
+    proc_var = tk.StringVar(value=preset_label(cfg.get("proc", DEFAULT_PROC)))
+    proc_entry = ttk.Combobox(proc_row, textvariable=proc_var, width=24,
+                              font=("Consolas", 10), state="normal",
+                              values=[preset_label(e) for e, _ in PRESETS])
     proc_entry.pack(side="left")
     btn_detect = tk.Button(proc_row, text="检测正在出声的进程",
                            font=("Microsoft YaHei UI", 9), padx=6,
                            command=lambda: do_detect())
     btn_detect.pack(side="left", padx=(6, 0))
-    tk.Label(proc_row, text="  进程名或 PID，改完回车保存", bg="#f5f6f8",
+    tk.Label(proc_row, text="  选现成的，或直接填进程名 / PID，回车保存", bg="#f5f6f8",
              fg="#999", font=("Microsoft YaHei UI", 9)).pack(side="left")
 
     wx_label = tk.Label(top, text="状态      ○ 未连接", bg="#f5f6f8",
@@ -793,8 +824,8 @@ def run_gui():
     mode_label.pack(fill="x")
 
     def commit_proc(_e=None):
-        name = proc_var.get().strip() or DEFAULT_PROC
-        proc_var.set(name)
+        name = parse_proc(proc_var.get()) or DEFAULT_PROC
+        proc_var.set(preset_label(name))
         cfg["proc"] = name
         save_config(cfg)
         ui_q.put(("status", f"已切换到 {name}"))
@@ -995,7 +1026,7 @@ def run_gui():
         root.after(100, poll_queue)
 
     def refresh_wechat():
-        name = proc_var.get().strip() or DEFAULT_PROC
+        name = parse_proc(proc_var.get()) or DEFAULT_PROC
         procs = find_procs(name)
         if procs:
             target = pick_target(procs)
@@ -1008,7 +1039,7 @@ def run_gui():
     def do_start():
         if state["running"]:
             return
-        name = proc_var.get().strip() or DEFAULT_PROC
+        name = parse_proc(proc_var.get()) or DEFAULT_PROC
         try:
             sil = float(sil_var.get())
         except ValueError:
