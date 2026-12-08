@@ -653,9 +653,7 @@ class Engine:
         pre = deque(maxlen=int(PRE_ROLL / BLOCK_SEC))
         clip = None
         quiet = 0
-        tail_n = max(1, int(round(self.tail_silence / BLOCK_SEC)))
         min_n = int(MIN_CLIP / BLOCK_SEC)
-        max_n = max(1, int(self.max_clip_sec / BLOCK_SEC))
         thr = 0.0035
         next_tick = time.time()
 
@@ -674,11 +672,16 @@ class Engine:
             win.append(rms)
             floor = float(np.percentile(win, 20)) if len(win) >= 10 else rms
             thr = max(0.0035, floor * 3.0)
+            # 每轮重算：界面上改「自动切条 / 静音 N 秒」要能立刻生效，不用重开录音
+            tail_n = max(1, int(round(self.tail_silence / BLOCK_SEC)))
+            max_n = max(1, int(self.max_clip_sec / BLOCK_SEC))
 
             if clip is None:
                 pre.append(block)
                 if rms > thr and float(np.max(np.abs(block))) > 0.015:
-                    clip = list(pre) + [block]
+                    # pre 里已经包含刚 append 的 block，不能再拼一次，
+                    # 否则开头 0.1 秒会重复一遍（听起来就是开头的“重音/回声”）
+                    clip = list(pre)
                     pre.clear()
                     quiet = 0
             else:
@@ -1069,7 +1072,28 @@ def run_gui():
     def _sync_sil_state(*_):
         sil_entry.config(state="normal" if split_var.get() else "disabled")
 
+    def _push_opts(*_):
+        """勾选/改秒数立刻生效：录音中也能改，不用停下来重开。"""
+        try:
+            sil = float(sil_var.get())
+        except ValueError:
+            return
+        sil = min(30.0, max(0.5, sil))
+        cfg["auto_split"] = bool(split_var.get())
+        cfg["tail_silence"] = sil
+        save_config(cfg)
+        eng = state["engine"]
+        if eng is not None:
+            eng.auto_split = bool(split_var.get())
+            eng.tail_silence = sil
+            if split_var.get():
+                status_label.config(text=f"● 监听中（静音 {sil:g} 秒自动切条）", fg="#2b7a4b")
+            else:
+                status_label.config(text="● 监听中（连续录，点■停止才存盘）", fg="#2b7a4b")
+
     split_var.trace_add("write", _sync_sil_state)
+    split_var.trace_add("write", _push_opts)
+    sil_var.trace_add("write", _push_opts)
     _sync_sil_state()
 
     def on_close():
