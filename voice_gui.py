@@ -331,6 +331,178 @@ def pick_target(procs):
     return procs[0]["pid"] if procs else None
 
 
+# ------------------------------------------------- 音频会话枚举 / 目标解析
+# 浏览器动辄几十个同名进程（实测 Edge 有 40 个 msedge.exe），靠"内存最大"猜主进程
+# 经常猜错——实测真正在播视频的那个 PID 根本不在内存前五名里。直接问系统谁在出声最可靠。
+
+CLSID_MMDeviceEnumerator = GUID.parse("BCDE0395-E52F-467C-8E3D-C4579291692E")
+IID_IMMDeviceEnumerator = GUID.parse("A95664D2-9614-4F35-A746-DE8DB63617E6")
+IID_IAudioSessionManager2 = GUID.parse("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F")
+IID_IAudioSessionControl2 = GUID.parse("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D")
+IID_IAudioMeterInformation = GUID.parse("C02216F6-8C67-4B5B-9D00-D008E73E0064")
+CLSCTX_ALL = 23
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+CS_ACTIVE = 1
+
+# 永远挂着音频会话、但不会是你想录的东西（系统音频引擎 / 显卡容器等）
+NOISE_PROCESSES = {"audiodg.exe", "nvcontainer.exe", "svchost.exe", "system",
+                   "registry", "msmpeng.exe"}
+
+
+def exe_name(pid):
+    """PID -> 可执行文件名；取不到（进程已退出 / 无权限）返回空串。"""
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            n = ctypes.c_uint(1024)
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+                return os.path.basename(buf.value)
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        pass
+    return ""
+
+
+def list_audio_sessions():
+    """枚举所有播放设备上正在出声的音频会话。
+
+    返回 [{'pid': int, 'name': str, 'peak': float}]，按音量降序；
+    不含系统提示音（pid 0）和已静音的会话。全程只读，不改变任何设置。
+    """
+    found = {}
+    try:
+        ole32 = ctypes.WinDLL("ole32")
+        ole32.CoInitialize(None)
+    except Exception:
+        return []
+    enum = ctypes.c_void_p()
+    coll = ctypes.c_void_p()
+    try:
+        hr = ole32.CoCreateInstance(ctypes.byref(CLSID_MMDeviceEnumerator), None,
+                                    CLSCTX_ALL, ctypes.byref(IID_IMMDeviceEnumerator),
+                                    ctypes.byref(enum))
+        if hr < 0:
+            return []
+        # EnumAudioEndpoints(eRender=0, DEVICE_STATE_ACTIVE=1)
+        if vcall(enum, 3, HRESULT, ctypes.c_int, ctypes.c_uint,
+                 ctypes.POINTER(ctypes.c_void_p))(enum, 0, 1, ctypes.byref(coll)) < 0:
+            return []
+        count = ctypes.c_int()
+        vcall(coll, 3, HRESULT, ctypes.POINTER(ctypes.c_int))(coll, ctypes.byref(count))
+        for i in range(max(0, count.value)):
+            dev = ctypes.c_void_p()
+            if vcall(coll, 4, HRESULT, ctypes.c_int,
+                     ctypes.POINTER(ctypes.c_void_p))(coll, i, ctypes.byref(dev)) < 0:
+                continue
+            _scan_device(dev, found)
+            com_release(dev)
+    except Exception:
+        pass
+    finally:
+        com_release(coll)
+        com_release(enum)
+        try:
+            ole32.CoUninitialize()
+        except Exception:
+            pass
+    rows = [v for v in found.values()
+            if v["pid"] and v["name"].lower() not in NOISE_PROCESSES]
+    rows.sort(key=lambda d: (-d["peak"], d["name"].lower()))
+    return rows
+
+
+def _scan_device(dev, found):
+    """把一个播放设备上的活动会话记进 found（按 pid 去重，取较大音量）。"""
+    mgr = ctypes.c_void_p()
+    hr = vcall(dev, 3, HRESULT, ctypes.POINTER(GUID), ctypes.c_uint, ctypes.c_void_p,
+               ctypes.POINTER(ctypes.c_void_p))(dev, ctypes.byref(IID_IAudioSessionManager2),
+                                                CLSCTX_ALL, None, ctypes.byref(mgr))
+    if hr < 0:
+        return
+    enum2 = ctypes.c_void_p()
+    if vcall(mgr, 5, HRESULT, ctypes.POINTER(ctypes.c_void_p))(mgr, ctypes.byref(enum2)) < 0:
+        com_release(mgr)
+        return
+    n = ctypes.c_int()
+    vcall(enum2, 3, HRESULT, ctypes.POINTER(ctypes.c_int))(enum2, ctypes.byref(n))
+    for i in range(max(0, n.value)):
+        ctl = ctypes.c_void_p()
+        if vcall(enum2, 4, HRESULT, ctypes.c_int,
+                 ctypes.POINTER(ctypes.c_void_p))(enum2, i, ctypes.byref(ctl)) < 0:
+            continue
+        try:
+            state = ctypes.c_int()
+            vcall(ctl, 3, HRESULT, ctypes.POINTER(ctypes.c_int))(ctl, ctypes.byref(state))
+            if state.value != CS_ACTIVE:
+                continue
+            ctl2 = ctypes.c_void_p()
+            if vcall(ctl, 0, HRESULT, ctypes.POINTER(GUID),
+                     ctypes.POINTER(ctypes.c_void_p))(ctl, ctypes.byref(IID_IAudioSessionControl2),
+                                                     ctypes.byref(ctl2)) < 0:
+                continue
+            try:
+                pid = ctypes.c_uint(0)
+                vcall(ctl2, 14, HRESULT, ctypes.POINTER(ctypes.c_uint))(ctl2, ctypes.byref(pid))
+                if not pid.value:
+                    continue          # 系统提示音
+                syssnd = ctypes.c_int(0)
+                if vcall(ctl2, 15, HRESULT, ctypes.POINTER(ctypes.c_int))(ctl2, ctypes.byref(syssnd)) >= 0 and syssnd.value:
+                    continue
+                peak = 0.0
+                meter = ctypes.c_void_p()
+                if vcall(ctl, 0, HRESULT, ctypes.POINTER(GUID),
+                         ctypes.POINTER(ctypes.c_void_p))(ctl, ctypes.byref(IID_IAudioMeterInformation),
+                                                         ctypes.byref(meter)) >= 0:
+                    f = ctypes.c_float(0.0)
+                    if vcall(meter, 3, HRESULT, ctypes.POINTER(ctypes.c_float))(meter, ctypes.byref(f)) >= 0:
+                        peak = float(f.value)
+                    com_release(meter)
+                old = found.get(pid.value)
+                name = (old or {}).get("name") or exe_name(pid.value) or f"PID {pid.value}"
+                if old is None or peak > old["peak"]:
+                    found[pid.value] = {"pid": pid.value, "name": name, "peak": peak}
+            finally:
+                com_release(ctl2)
+        finally:
+            com_release(ctl)
+    com_release(enum2)
+    com_release(mgr)
+
+
+def resolve_target(spec):
+    """把界面里那一行文本解析成 PID。
+
+    支持写法：进程名（Weixin.exe / msedge.exe）或 PID（13072）。
+    名字对应多个进程时，优先挑**正在出声**那个，其次才是内存最大的。
+    返回 (pid, 显示名, 错误信息)。
+    """
+    text = (spec or DEFAULT_PROC).strip()
+    if text.isdigit():
+        pid = int(text)
+        name = exe_name(pid)
+        if not name:
+            return None, text, f"PID {pid} 不存在或没有权限"
+        return pid, f"{name} PID {pid}", None
+    procs = find_procs(text)
+    if not procs:
+        return None, text, f"没找到进程 {text}，请先打开它"
+    chosen = None
+    if len(procs) > 1:
+        active = set(s["pid"] for s in list_audio_sessions())
+        for p in procs:
+            if p["pid"] in active:
+                chosen = p["pid"]
+                break
+    if chosen is None:
+        chosen = pick_target(procs)
+    return chosen, f"{exe_name(chosen) or text} PID {chosen}", None
+
+
 def to_out_rate(mono):
     f = CAPTURE_RATE // OUT_RATE
     if f > 1 and len(mono) >= f:
@@ -387,19 +559,18 @@ class Engine:
             return
         self.running = True
         self._buffers.clear()
-        procs = find_procs(self.proc_name)
-        if not procs:
-            self.on_status(f"没找到进程 {self.proc_name}，请先打开它")
+        pid, label, err = resolve_target(self.proc_name)
+        if err:
+            self.on_status(err)
             self.running = False
             return False
-        pid = pick_target(procs)
         self.target_pid = pid
         t = threading.Thread(target=self._capture_loop, args=(pid,), daemon=True)
         t.start()
         self._workers.append(t)
         self._analyzer = threading.Thread(target=self._analyze_loop, daemon=True)
         self._analyzer.start()
-        self.on_status(f"已开始监听 {self.proc_name} 主进程 PID {pid}")
+        self.on_status(f"已开始监听 {label}")
         return True
 
     def stop(self):
@@ -570,7 +741,11 @@ def run_gui():
     proc_entry = tk.Entry(proc_row, textvariable=proc_var, width=22,
                           font=("Consolas", 10))
     proc_entry.pack(side="left")
-    tk.Label(proc_row, text="  （QQ 填 QQ.exe；改完回车保存）", bg="#f5f6f8",
+    btn_detect = tk.Button(proc_row, text="检测正在出声的进程",
+                           font=("Microsoft YaHei UI", 9), padx=6,
+                           command=lambda: do_detect())
+    btn_detect.pack(side="left", padx=(6, 0))
+    tk.Label(proc_row, text="  进程名或 PID，改完回车保存", bg="#f5f6f8",
              fg="#999", font=("Microsoft YaHei UI", 9)).pack(side="left")
 
     wx_label = tk.Label(top, text="状态      ○ 未连接", bg="#f5f6f8",
@@ -589,6 +764,68 @@ def run_gui():
 
     proc_entry.bind("<Return>", commit_proc)
     proc_entry.bind("<FocusOut>", commit_proc)
+
+    def choose_session(sessions):
+        """多个程序在出声时，让用户选一个。"""
+        win = tk.Toplevel(root)
+        win.title("正在出声的进程")
+        win.geometry("440x280")
+        win.transient(root)
+        tk.Label(win, text="双击选一项（数字是实时音量峰值）", bg="#f5f6f8",
+                 font=("Microsoft YaHei UI", 9), fg="#666").pack(fill="x", padx=10, pady=(10, 0))
+        box = tk.Frame(win)
+        box.pack(fill="both", expand=True, padx=10, pady=8)
+        lb = tk.Listbox(box, font=("Consolas", 10), activestyle="none")
+        sb = tk.Scrollbar(box, orient="vertical", command=lb.yview)
+        lb.configure(yscrollcommand=sb.set)
+        lb.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        for s in sessions:
+            lb.insert("end", "%-26s PID %-7d %3.0f%%" % (s["name"], s["pid"], s["peak"] * 100))
+
+        def take(_e=None):
+            sel = lb.curselection()
+            if not sel:
+                return
+            s = sessions[sel[0]]
+            proc_var.set(str(s["pid"]))
+            commit_proc()
+            ui_q.put(("status", "已选中 %s（PID %d）" % (s["name"], s["pid"])))
+            win.destroy()
+
+        lb.bind("<Double-Button-1>", take)
+        lb.bind("<Return>", take)
+        tk.Button(win, text="就用这个", font=("Microsoft YaHei UI", 10),
+                  command=take).pack(pady=(0, 10))
+
+    def do_detect():
+        btn_detect.config(state="disabled", text="检测中…")
+        try:
+            # 采样两次取较大值：视频缓冲的一瞬峰值会是 0，容易误判成"没在出声"
+            first = list_audio_sessions()
+            time.sleep(0.25)
+            second = list_audio_sessions()
+            merged = {}
+            for s in first + second:
+                old = merged.get(s["pid"])
+                if old is None or s["peak"] > old["peak"]:
+                    merged[s["pid"]] = s
+            sessions = sorted(merged.values(), key=lambda d: (-d["peak"], d["name"].lower()))
+        except Exception as e:
+            btn_detect.config(state="normal", text="检测正在出声的进程")
+            messagebox.showerror("检测失败", str(e))
+            return
+        btn_detect.config(state="normal", text="检测正在出声的进程")
+        if not sessions:
+            messagebox.showinfo("检测", "现在没有任何程序在放声音。\n先让目标程序放出声（比如点开视频），再点检测。")
+            return
+        if len(sessions) == 1:
+            s = sessions[0]
+            proc_var.set(str(s["pid"]))
+            commit_proc()
+            ui_q.put(("status", "已选中 %s（PID %d），点开始录音" % (s["name"], s["pid"])))
+            return
+        choose_session(sessions)
 
     mid = tk.Frame(root, bg="#f5f6f8", padx=14)
     mid.pack(fill="x")
@@ -801,6 +1038,16 @@ if __name__ == "__main__":
             lines.append(f"dep_error={e!r}")
         procs = find_procs(DEFAULT_PROC)
         lines.append(f"procs={[(d['pid'], d['mem'] // 1048576) for d in procs]}")
+        try:
+            sess = list_audio_sessions()
+            lines.append("sessions=" + str([(s['name'], s['pid'], round(s['peak'], 3)) for s in sess]))
+        except Exception as e:
+            lines.append(f"session_error={e!r}")
+        try:
+            pid, label, err = resolve_target(DEFAULT_PROC)
+            lines.append(f"resolve={label} err={err}")
+        except Exception as e:
+            lines.append(f"resolve_error={e!r}")
         lines.append(f"caps=48000/{CAPTURE_CH}ch int16 -> 24000 mono")
         with open(rep, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))

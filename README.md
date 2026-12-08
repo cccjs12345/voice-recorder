@@ -7,7 +7,7 @@
 直接抓目标进程自己的音频流——你在微信里点一条语音，它就存成一个干净的 wav。
 
 ```
-进程  [Weixin.exe        ]  （QQ 填 QQ.exe；改完回车保存）
+进程  [Weixin.exe        ] [检测正在出声的进程]  进程名或 PID，回车保存
 状态  ● Weixin.exe 已运行  5 个进程，主进程 PID 20284
 方式  进程回环（只抓目标进程，不混其它声音）
 ● 监听中（在 Weixin.exe 里播放声音）              已录 3 条
@@ -76,7 +76,7 @@ python voice_gui.py            # 或双击 启动录音.bat
 
 ## 换成别的软件
 
-顶部"进程"框填进程名（不带路径），回车保存到 `config.json`：
+「进程」框支持两种写法：**进程名**（不带路径）或 **PID**，回车保存到 `config.json`：
 
 | 目标 | 进程名 |
 |---|---|
@@ -84,9 +84,18 @@ python voice_gui.py            # 或双击 启动录音.bat
 | 微信 3.x | `WeChat.exe` |
 | QQ | `QQ.exe` |
 | 钉钉 | `DingTalk.exe` |
-| 浏览器网页音频 | `chrome.exe` / `msedge.exe` |
+| 浏览器网页音频 / 视频 | `chrome.exe` / `msedge.exe`，或直接用 PID |
 
 命令行等价写法：`语音录音机.exe --proc QQ.exe`
+
+### 浏览器：用「检测」按钮，别靠猜
+
+浏览器一开就是几十个同名进程（实测 Edge 40 个 `msedge.exe`），**正在放视频的那个并不在内存最大的进程上**，光填名字会绑到空进程。
+
+点 **【检测正在出声的进程】** → 读取系统音频会话（`IAudioSessionManager2` + `IAudioSessionControl2::GetProcessId`），
+直接拿到真正在出声的 PID；有多个时弹列表选一个。填名字时也会自动优先选在出声的那一个。
+
+> 录长视频注意：连续音频不会切条，会录成一整条；24 kHz 单声道约 **165 MB / 小时**，建议勾上「同时导出 MP3」。
 
 ## 切条规则
 
